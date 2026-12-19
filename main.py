@@ -1,3 +1,4 @@
+
 import os
 import json
 import sqlite3
@@ -16,6 +17,7 @@ from telegram import (
     InlineKeyboardMarkup,
 )
 from telegram.constants import ChatMemberStatus
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -35,7 +37,9 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 
 ADMIN_IDS = {
     int(x.strip())
-    for x in os.environ.get("ADMIN_IDS", "1305881282").split(",")
+    for x in os.environ.get(
+        "ADMIN_IDS", "1305881282"
+    ).split(",")
     if x.strip()
 }
 
@@ -43,7 +47,9 @@ ADMIN_GROUP_ID = int(os.environ["ADMIN_GROUP_ID"])
 SIGNAL_GROUP_ID = int(os.environ["SIGNAL_GROUP_ID"])
 
 GOOGLE_SHEET_ID = os.environ["GOOGLE_SHEET_ID"]
-GOOGLE_SERVICE_ACCOUNT_JSON = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
+GOOGLE_SERVICE_ACCOUNT_JSON = os.environ[
+    "GOOGLE_SERVICE_ACCOUNT_JSON"
+]
 
 TRIAL_MINUTES = 30
 
@@ -61,12 +67,17 @@ PACKAGES = {
 }
 
 BASE_DIR = Path(__file__).resolve().parent
-QRIS_FILE = BASE_DIR / "assets" / "qris.png"
+ASSETS_DIR = BASE_DIR / "assets"
+
+QRIS_FILE = ASSETS_DIR / "qris.jpg"
+PRICE_IMAGE_FILE = ASSETS_DIR / "harga_paket.png"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_FILE = DATA_DIR / "membership.db"
+
+WIB = timezone(timedelta(hours=7))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,6 +85,8 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger("SIGNAL_AI_MEMBERSHIP")
+
+application = None
 
 
 # =========================================================
@@ -88,6 +101,7 @@ def db():
 
 def init_database():
     with db() as con:
+
         con.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 telegram_id INTEGER PRIMARY KEY,
@@ -129,6 +143,8 @@ def init_database():
             )
         """)
 
+    logger.info("Database initialized.")
+
 
 def get_user(user_id):
     with db() as con:
@@ -142,29 +158,49 @@ def save_user(user_id, username, full_name):
     now = datetime.now(timezone.utc).isoformat()
 
     with db() as con:
+
         con.execute("""
             INSERT OR IGNORE INTO users
-            (telegram_id, username, full_name, first_start_at)
+            (
+                telegram_id,
+                username,
+                full_name,
+                first_start_at
+            )
             VALUES (?, ?, ?, ?)
-        """, (user_id, username or "", full_name or "", now))
+        """, (
+            user_id,
+            username or "",
+            full_name or "",
+            now,
+        ))
 
         con.execute("""
             UPDATE users
             SET username=?, full_name=?
             WHERE telegram_id=?
-        """, (username or "", full_name or "", user_id))
+        """, (
+            username or "",
+            full_name or "",
+            user_id,
+        ))
 
 
 def update_user(user_id, **fields):
-    if not fields:
-        return
 
     allowed = {
-        "username", "full_name", "trial_status",
-        "trial_started_at", "trial_ends_at",
-        "package", "amount", "payment_status",
-        "paid_at", "membership_ends_at",
-        "membership_status", "invite_link",
+        "username",
+        "full_name",
+        "trial_status",
+        "trial_started_at",
+        "trial_ends_at",
+        "package",
+        "amount",
+        "payment_status",
+        "paid_at",
+        "membership_ends_at",
+        "membership_status",
+        "invite_link",
         "admin_notes",
     }
 
@@ -215,7 +251,10 @@ SHEET_HEADERS = [
 
 
 def get_worksheet():
-    credentials_info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
+
+    credentials_info = json.loads(
+        GOOGLE_SERVICE_ACCOUNT_JSON
+    )
 
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
@@ -228,53 +267,96 @@ def get_worksheet():
     )
 
     client = gspread.authorize(credentials)
+
     spreadsheet = client.open_by_key(GOOGLE_SHEET_ID)
-    worksheet = spreadsheet.worksheet("MEMBERS")
+
+    try:
+        worksheet = spreadsheet.worksheet("MEMBERS")
+
+    except gspread.WorksheetNotFound:
+
+        logger.warning(
+            "Tab MEMBERS belum tersedia. Membuat tab baru."
+        )
+
+        worksheet = spreadsheet.add_worksheet(
+            title="MEMBERS",
+            rows=1000,
+            cols=15,
+        )
+
+    current_headers = worksheet.row_values(1)
+
+    if current_headers != SHEET_HEADERS:
+        worksheet.update(
+            range_name="A1:O1",
+            values=[SHEET_HEADERS],
+        )
 
     return worksheet
 
 
 def sync_user_to_sheet(user_id):
+
     user = get_user(user_id)
 
     if not user:
         return
 
-    worksheet = get_worksheet()
+    try:
 
-    records = worksheet.get_all_records()
+        worksheet = get_worksheet()
 
-    row_values = [
-        user["telegram_id"],
-        user["username"],
-        user["full_name"],
-        user["first_start_at"],
-        user["trial_status"],
-        user["trial_started_at"] or "",
-        user["trial_ends_at"] or "",
-        user["package"] or "",
-        user["amount"] or "",
-        user["payment_status"] or "",
-        user["paid_at"] or "",
-        user["membership_ends_at"] or "",
-        user["membership_status"] or "",
-        user["invite_link"] or "",
-        user["admin_notes"] or "",
-    ]
+        row_values = [
+            user["telegram_id"],
+            user["username"] or "",
+            user["full_name"] or "",
+            user["first_start_at"] or "",
+            user["trial_status"] or "",
+            user["trial_started_at"] or "",
+            user["trial_ends_at"] or "",
+            user["package"] or "",
+            user["amount"] or "",
+            user["payment_status"] or "",
+            user["paid_at"] or "",
+            user["membership_ends_at"] or "",
+            user["membership_status"] or "",
+            user["invite_link"] or "",
+            user["admin_notes"] or "",
+        ]
 
-    for row_number, record in enumerate(records, start=2):
-        if str(record.get("telegram_id")) == str(user_id):
+        telegram_ids = worksheet.col_values(1)
+
+        existing_row = None
+
+        for row_number, value in enumerate(
+            telegram_ids[1:],
+            start=2,
+        ):
+            if str(value).strip() == str(user_id):
+                existing_row = row_number
+                break
+
+        if existing_row:
             worksheet.update(
-                range_name=f"A{row_number}:O{row_number}",
+                range_name=f"A{existing_row}:O{existing_row}",
                 values=[row_values],
             )
-            return
+        else:
+            worksheet.append_row(
+                row_values,
+                value_input_option="USER_ENTERED",
+            )
 
-    worksheet.append_row(row_values, value_input_option="USER_ENTERED")
+    except Exception:
+        logger.exception(
+            "Google Sheets sync gagal untuk user %s",
+            user_id,
+        )
 
 
 # =========================================================
-# TIME AND INVITE HELPERS
+# TIME HELPERS
 # =========================================================
 
 def now_utc():
@@ -282,6 +364,7 @@ def now_utc():
 
 
 def parse_time(value):
+
     if not value:
         return None
 
@@ -293,7 +376,28 @@ def parse_time(value):
     return result
 
 
+def format_wib(value):
+
+    if not value:
+        return "-"
+
+    parsed = parse_time(value)
+
+    return parsed.astimezone(WIB).strftime(
+        "%d-%m-%Y %H:%M WIB"
+    )
+
+
+def format_rupiah(amount):
+    return f"Rp{amount:,}".replace(",", ".")
+
+
+# =========================================================
+# INVITE HELPERS
+# =========================================================
+
 async def create_invite(user_id, purpose):
+
     link = await application.bot.create_chat_invite_link(
         chat_id=SIGNAL_GROUP_ID,
         member_limit=1,
@@ -306,7 +410,12 @@ async def create_invite(user_id, purpose):
     with db() as con:
         con.execute("""
             INSERT OR REPLACE INTO invites
-            (invite_link, telegram_id, purpose, created_at)
+            (
+                invite_link,
+                telegram_id,
+                purpose,
+                created_at
+            )
             VALUES (?, ?, ?, ?)
         """, (
             invite_url,
@@ -315,13 +424,18 @@ async def create_invite(user_id, purpose):
             now_utc().isoformat(),
         ))
 
-    update_user(user_id, invite_link=invite_url)
+    update_user(
+        user_id,
+        invite_link=invite_url,
+    )
+
     sync_user_to_sheet(user_id)
 
     return invite_url
 
 
 def find_invite(invite_url):
+
     with db() as con:
         return con.execute(
             "SELECT * FROM invites WHERE invite_link=?",
@@ -330,27 +444,75 @@ def find_invite(invite_url):
 
 
 # =========================================================
-# USER MENU
+# PACKAGE MENU
 # =========================================================
 
 def package_keyboard():
+
     return InlineKeyboardMarkup([
+
         [
             InlineKeyboardButton(
                 "1 Bulan - Rp200.000",
                 callback_data="package:month",
             )
         ],
+
         [
             InlineKeyboardButton(
                 "1 Tahun - Rp500.000",
                 callback_data="package:year",
             )
         ],
+
     ])
 
 
+def renewal_caption():
+
+    return (
+        "🚀 PERPANJANG GRUP AI KAMU SEKARANG!\n\n"
+        "Masa trial atau membership Anda telah berakhir.\n\n"
+        "Pilih paket untuk mendapatkan kembali akses "
+        "ke grup SIGNAL AI.\n\n"
+        "🥉 1 Bulan : Rp200.000\n"
+        "💎 1 Tahun : Rp500.000\n\n"
+        "Klik tombol di bawah untuk memilih paket."
+    )
+
+
+async def send_renewal_offer(chat_id, context):
+
+    keyboard = package_keyboard()
+
+    if PRICE_IMAGE_FILE.exists():
+
+        try:
+            with open(PRICE_IMAGE_FILE, "rb") as photo:
+
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=photo,
+                    caption=renewal_caption(),
+                    reply_markup=keyboard,
+                )
+
+            return
+
+        except Exception:
+            logger.exception(
+                "Gagal mengirim gambar harga."
+            )
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=renewal_caption(),
+        reply_markup=keyboard,
+    )
+
+
 async def show_packages(chat_id, context):
+
     await context.bot.send_message(
         chat_id=chat_id,
         text=(
@@ -362,67 +524,104 @@ async def show_packages(chat_id, context):
     )
 
 
+# =========================================================
+# START COMMAND
+# =========================================================
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     user = update.effective_user
 
     if not user:
         return
 
-    save_user(user.id, user.username, user.full_name)
+    save_user(
+        user.id,
+        user.username,
+        user.full_name,
+    )
 
     record = get_user(user.id)
 
     await update.message.reply_text(
         f"Halo {user.first_name}!\n\n"
-        "Selamat datang di SIGNAL AI MEMBERSHIP.\n"
+        "Selamat datang di SIGNAL AI MEMBERSHIP."
     )
 
     if record["membership_status"] == "ACTIVE":
-        expiry = record["membership_ends_at"] or "-"
+
+        expiry = format_wib(
+            record["membership_ends_at"]
+        )
+
         await update.message.reply_text(
-            f"Membership Anda masih aktif.\n"
+            "Membership Anda masih aktif.\n\n"
             f"Masa aktif berakhir: {expiry}"
         )
+
         return
 
     if record["trial_status"] == "NEVER":
-        invite = await create_invite(user.id, "TRIAL")
 
-        update_user(user.id, trial_status="INVITED")
+        invite = await create_invite(
+            user.id,
+            "TRIAL",
+        )
+
+        update_user(
+            user.id,
+            trial_status="INVITED",
+        )
+
         sync_user_to_sheet(user.id)
 
         await update.message.reply_text(
-            "Anda mendapatkan trial gratis selama 30 menit.\n\n"
-            "Waktu trial baru dimulai ketika Anda berhasil masuk "
-            "ke grup Signal AI.\n\n"
+            "🎁 Anda mendapatkan trial gratis selama "
+            f"{TRIAL_MINUTES} menit.\n\n"
+            "Waktu trial dimulai ketika Anda berhasil "
+            "masuk ke grup Signal AI.\n\n"
             f"Link masuk trial:\n{invite}\n\n"
-            "Link ini hanya dapat digunakan satu kali."
+            "Link hanya dapat digunakan satu kali."
         )
+
         return
 
     if record["trial_status"] in ("INVITED", "ACTIVE"):
+
         await update.message.reply_text(
-            "Trial Anda sudah pernah diberikan atau sedang berjalan.\n"
+            "Trial Anda sudah pernah diberikan atau "
+            "sedang berjalan.\n\n"
             "Silakan pilih paket langganan."
         )
-        await show_packages(update.effective_chat.id, context)
+
+        await show_packages(
+            update.effective_chat.id,
+            context,
+        )
+
         return
 
-    await show_packages(update.effective_chat.id, context)
+    await send_renewal_offer(
+        update.effective_chat.id,
+        context,
+    )
 
 
 # =========================================================
-# PACKAGE SELECTION AND PAYMENT
+# PACKAGE SELECTION AND QRIS
 # =========================================================
 
 async def package_selected(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+
     query = update.callback_query
+
     await query.answer()
 
     user_id = query.from_user.id
+
     choice = query.data.split(":")[1]
 
     if choice not in PACKAGES:
@@ -443,65 +642,107 @@ async def package_selected(
         payment_status="WAITING_PROOF",
     )
 
-    context.user_data["selected_package"] = choice
-    context.user_data["awaiting_proof"] = True
-
     sync_user_to_sheet(user_id)
 
     message = (
+        "💳 PEMBAYARAN SIGNAL AI MEMBERSHIP\n\n"
         f"PAKET: {package['name']}\n"
-        f"NOMINAL: Rp{package['amount']:,}\n\n"
-        "Silakan lakukan pembayaran melalui QRIS berikut.\n\n"
-        "Jika sudah mengirim, jangan lupa Screenshot bukti "
-        "transaksi dan kirim ke sini."
+        f"NOMINAL: {format_rupiah(package['amount'])}\n\n"
+        "Silakan lakukan pembayaran melalui QRIS.\n\n"
+        "Setelah pembayaran berhasil, kirim screenshot "
+        "bukti transaksi melalui chat ini.\n\n"
+        "Admin akan memeriksa pembayaran Anda."
     )
 
     if QRIS_FILE.exists():
-        with open(QRIS_FILE, "rb") as photo:
-            await query.message.reply_photo(
-                photo=photo,
-                caption=message,
-            )
-    else:
-        await query.message.reply_text(
-            message + "\n\n[QRIS belum dipasang oleh admin]"
-        )
 
+        try:
+
+            with open(QRIS_FILE, "rb") as photo:
+
+                await query.message.reply_photo(
+                    photo=photo,
+                    caption=message,
+                )
+
+            return
+
+        except Exception:
+            logger.exception(
+                "Gagal mengirim gambar QRIS."
+            )
+
+    await query.message.reply_text(
+        message + "\n\n⚠️ QRIS belum tersedia."
+    )
+
+
+# =========================================================
+# RECEIVE PAYMENT PROOF
+# =========================================================
 
 async def receive_proof(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+
     user = update.effective_user
 
     if not user:
         return
 
-    if not context.user_data.get("awaiting_proof"):
+    record = get_user(user.id)
+
+    if not record or record["payment_status"] != "WAITING_PROOF":
+
         await update.message.reply_text(
-            "Silakan pilih paket terlebih dahulu dengan /start."
+            "Silakan pilih paket langganan terlebih dahulu "
+            "melalui menu perpanjangan."
         )
+
         return
 
     if not update.message.photo:
+
         await update.message.reply_text(
-            "Mohon kirim bukti pembayaran dalam bentuk screenshot/foto."
+            "Mohon kirim bukti pembayaran dalam bentuk "
+            "screenshot atau foto."
         )
+
         return
 
-    choice = context.user_data.get("selected_package")
+    package = next(
+        (
+            item
+            for item in PACKAGES.values()
+            if item["name"] == record["package"]
+        ),
+        None,
+    )
 
-    if choice not in PACKAGES:
+    if not package:
+
+        await update.message.reply_text(
+            "Data paket tidak ditemukan. Silakan pilih "
+            "paket kembali."
+        )
+
         return
 
-    package = PACKAGES[choice]
     screenshot_id = update.message.photo[-1].file_id
 
     with db() as con:
+
         cursor = con.execute("""
             INSERT INTO payments
-            (telegram_id, package, amount, screenshot_file_id,
-             status, created_at)
+            (
+                telegram_id,
+                package,
+                amount,
+                screenshot_file_id,
+                status,
+                created_at
+            )
             VALUES (?, ?, ?, ?, 'PENDING', ?)
         """, (
             user.id,
@@ -513,96 +754,165 @@ async def receive_proof(
 
         payment_id = cursor.lastrowid
 
-    context.user_data["awaiting_proof"] = False
+    update_user(
+        user.id,
+        payment_status="PENDING",
+    )
+
+    sync_user_to_sheet(user.id)
 
     caption = (
-        "BUKTI PEMBAYARAN SIGNAL AI\n\n"
+        "🔔 BUKTI PEMBAYARAN SIGNAL AI\n\n"
         f"Payment ID: {payment_id}\n"
         f"Nama: {user.full_name}\n"
         f"Username: @{user.username or '-'}\n"
         f"Telegram ID: {user.id}\n"
         f"Paket: {package['name']}\n"
-        f"Nominal: Rp{package['amount']:,}\n\n"
+        f"Nominal: {format_rupiah(package['amount'])}\n\n"
         "Silakan periksa bukti pembayaran."
     )
 
     keyboard = InlineKeyboardMarkup([
+
         [
             InlineKeyboardButton(
-                "APPROVE",
+                "✅ APPROVE",
                 callback_data=f"approve:{payment_id}",
             ),
+
             InlineKeyboardButton(
-                "REJECT",
+                "❌ REJECT",
                 callback_data=f"reject:{payment_id}",
             ),
         ]
+
     ])
 
-    await context.bot.send_photo(
-        chat_id=ADMIN_GROUP_ID,
-        photo=screenshot_id,
-        caption=caption,
-        reply_markup=keyboard,
-    )
+    try:
+
+        await context.bot.send_photo(
+            chat_id=ADMIN_GROUP_ID,
+            photo=screenshot_id,
+            caption=caption,
+            reply_markup=keyboard,
+        )
+
+    except TelegramError:
+
+        logger.exception(
+            "Gagal mengirim bukti pembayaran ke grup Admin."
+        )
+
+        with db() as con:
+            con.execute(
+                "UPDATE payments SET status='DELIVERY_FAILED' "
+                "WHERE id=?",
+                (payment_id,),
+            )
+
+        update_user(
+            user.id,
+            payment_status="WAITING_PROOF",
+        )
+
+        await update.message.reply_text(
+            "Bukti belum berhasil diteruskan ke Admin. "
+            "Silakan coba kirim kembali."
+        )
+
+        return
 
     await update.message.reply_text(
-        "Bukti pembayaran berhasil dikirim kepada Admin.\n\n"
+        "✅ Bukti pembayaran berhasil dikirim kepada Admin.\n\n"
         "Mohon tunggu proses verifikasi."
     )
 
 
 # =========================================================
-# ADMIN APPROVAL
+# ADMIN APPROVAL AND REJECTION
 # =========================================================
 
 async def admin_decision(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+
     query = update.callback_query
+
     admin_id = query.from_user.id
 
     if admin_id not in ADMIN_IDS:
+
         await query.answer(
             "Anda tidak memiliki izin Admin.",
             show_alert=True,
         )
+
         return
 
     action, payment_id_text = query.data.split(":")
+
     payment_id = int(payment_id_text)
 
     with db() as con:
+
         payment = con.execute(
             "SELECT * FROM payments WHERE id=?",
             (payment_id,),
         ).fetchone()
 
     if not payment:
-        await query.answer("Data pembayaran tidak ditemukan.", show_alert=True)
+
+        await query.answer(
+            "Data pembayaran tidak ditemukan.",
+            show_alert=True,
+        )
+
         return
 
     if payment["status"] != "PENDING":
+
         await query.answer(
             "Pembayaran ini sudah diproses sebelumnya.",
             show_alert=True,
         )
+
         return
 
     user_id = payment["telegram_id"]
 
     if action == "approve":
+
         package_key = (
-            "month" if payment["package"] == "1 Bulan" else "year"
+            "month"
+            if payment["package"] == "1 Bulan"
+            else "year"
         )
 
         days = PACKAGES[package_key]["days"]
-        expiry = now_utc() + timedelta(days=days)
+
+        current_user = get_user(user_id)
+
+        previous_expiry = parse_time(
+            current_user["membership_ends_at"]
+        )
+
+        base_time = now_utc()
+
+        if (
+            current_user["membership_status"] == "ACTIVE"
+            and previous_expiry
+            and previous_expiry > base_time
+        ):
+            base_time = previous_expiry
+
+        expiry = base_time + timedelta(days=days)
 
         with db() as con:
+
             con.execute(
-                "UPDATE payments SET status='APPROVED' WHERE id=?",
+                "UPDATE payments SET status='APPROVED' "
+                "WHERE id=? AND status='PENDING'",
                 (payment_id,),
             )
 
@@ -617,37 +927,55 @@ async def admin_decision(
             admin_notes=f"Approved by {admin_id}",
         )
 
-        invite = await create_invite(user_id, "PAID")
+        sync_user_to_sheet(user_id)
 
         try:
+
+            invite = await create_invite(
+                user_id,
+                "PAID",
+            )
+
             await context.bot.send_message(
                 chat_id=user_id,
                 text=(
-                    "Pembayaran Anda telah DISETUJUI.\n\n"
+                    "🎉 PEMBAYARAN ANDA DISETUJUI!\n\n"
                     f"Paket: {payment['package']}\n"
-                    f"Masa aktif sampai: {expiry.strftime('%d-%m-%Y %H:%M UTC')}\n\n"
-                    "Gunakan link berikut untuk masuk ke grup Signal AI:\n"
+                    f"Nominal: {format_rupiah(payment['amount'])}\n"
+                    f"Masa aktif sampai: {format_wib(expiry.isoformat())}\n\n"
+                    "Silakan gunakan link berikut untuk "
+                    "masuk ke grup Signal AI:\n\n"
                     f"{invite}\n\n"
                     "Link hanya dapat digunakan satu kali."
                 ),
             )
-        except Exception:
-            logger.exception("Tidak dapat mengirim pesan approval ke user.")
 
-        await query.answer("Pembayaran berhasil disetujui.")
+        except TelegramError:
+
+            logger.exception(
+                "Gagal mengirim link membership ke user %s",
+                user_id,
+            )
+
+        await query.answer(
+            "Pembayaran berhasil disetujui."
+        )
 
         await query.edit_message_caption(
             caption=(
-                query.message.caption
+                (query.message.caption or "")
                 + f"\n\nSTATUS: APPROVED oleh Admin {admin_id}"
             ),
             reply_markup=None,
         )
 
     elif action == "reject":
+
         with db() as con:
+
             con.execute(
-                "UPDATE payments SET status='REJECTED' WHERE id=?",
+                "UPDATE payments SET status='REJECTED' "
+                "WHERE id=? AND status='PENDING'",
                 (payment_id,),
             )
 
@@ -657,29 +985,39 @@ async def admin_decision(
             admin_notes=f"Rejected by {admin_id}",
         )
 
+        sync_user_to_sheet(user_id)
+
         try:
+
             await context.bot.send_message(
                 chat_id=user_id,
                 text=(
-                    "Mohon maaf, bukti pembayaran Anda belum dapat "
-                    "disetujui oleh Admin.\n\n"
-                    "Silakan hubungi Admin untuk pemeriksaan lebih lanjut."
+                    "❌ BUKTI PEMBAYARAN BELUM DISETUJUI.\n\n"
+                    "Mohon maaf, bukti pembayaran Anda "
+                    "belum dapat disetujui oleh Admin.\n\n"
+                    "Silakan pilih paket kembali dan kirim "
+                    "bukti pembayaran yang sesuai."
                 ),
+                reply_markup=package_keyboard(),
             )
-        except Exception:
-            logger.exception("Tidak dapat mengirim pesan rejection.")
 
-        await query.answer("Pembayaran ditolak.")
+        except TelegramError:
+
+            logger.exception(
+                "Gagal mengirim pesan rejection."
+            )
+
+        await query.answer(
+            "Pembayaran ditolak."
+        )
 
         await query.edit_message_caption(
             caption=(
-                query.message.caption
+                (query.message.caption or "")
                 + f"\n\nSTATUS: REJECTED oleh Admin {admin_id}"
             ),
             reply_markup=None,
         )
-
-    sync_user_to_sheet(user_id)
 
 
 # =========================================================
@@ -690,17 +1028,29 @@ async def member_update(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+
     event = update.chat_member
 
-    if not event or event.chat.id != SIGNAL_GROUP_ID:
+    if not event:
+        return
+
+    if event.chat.id != SIGNAL_GROUP_ID:
         return
 
     old_status = event.old_chat_member.status
     new_status = event.new_chat_member.status
 
     joined = (
-        old_status in ("left", "kicked")
-        and new_status in ("member", "restricted", "administrator", "creator")
+        old_status in (
+            ChatMemberStatus.LEFT,
+            ChatMemberStatus.BANNED,
+        )
+        and new_status in (
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.RESTRICTED,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.OWNER,
+        )
     )
 
     if not joined:
@@ -714,20 +1064,35 @@ async def member_update(
         return
 
     invite_url = invite_object.invite_link
+
     invite = find_invite(invite_url)
 
-    if not invite or invite["telegram_id"] != user_id:
-        logger.warning("Join dengan invite tidak dikenal: %s", user_id)
+    if not invite:
+        logger.warning(
+            "Join dengan invite tidak dikenal: %s",
+            user_id,
+        )
+        return
+
+    if invite["telegram_id"] != user_id:
+        logger.warning(
+            "Invite digunakan oleh ID berbeda: %s",
+            user_id,
+        )
         return
 
     if invite["purpose"] == "TRIAL":
+
         user = get_user(user_id)
 
         if not user or user["trial_status"] != "INVITED":
             return
 
         started = now_utc()
-        expires = started + timedelta(minutes=TRIAL_MINUTES)
+
+        expires = started + timedelta(
+            minutes=TRIAL_MINUTES
+        )
 
         update_user(
             user_id,
@@ -736,42 +1101,96 @@ async def member_update(
             trial_ends_at=expires.isoformat(),
         )
 
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=(
-                "Trial SIGNAL AI Anda sudah dimulai.\n"
-                f"Trial berlangsung selama {TRIAL_MINUTES} menit."
-            ),
+        sync_user_to_sheet(user_id)
+
+        try:
+
+            await context.bot.send_message(
+                chat_id=user_id,
+                text=(
+                    "🎁 TRIAL SIGNAL AI ANDA SUDAH DIMULAI!\n\n"
+                    f"Trial berlangsung selama {TRIAL_MINUTES} menit.\n"
+                    f"Berakhir pada: {expires.astimezone(WIB).strftime('%d-%m-%Y %H:%M WIB')}"
+                ),
+            )
+
+        except TelegramError:
+
+            logger.exception(
+                "Gagal mengirim notifikasi trial."
+            )
+
+        logger.info(
+            "Trial dimulai untuk %s",
+            user_id,
         )
 
-        sync_user_to_sheet(user_id)
-        logger.info("Trial dimulai untuk %s", user_id)
+
+# =========================================================
+# REMOVE USER FROM SIGNAL GROUP
+# =========================================================
+
+async def remove_from_group(user_id):
+
+    try:
+
+        await application.bot.ban_chat_member(
+            chat_id=SIGNAL_GROUP_ID,
+            user_id=user_id,
+        )
+
+        await application.bot.unban_chat_member(
+            chat_id=SIGNAL_GROUP_ID,
+            user_id=user_id,
+            only_if_banned=True,
+        )
+
+        logger.info(
+            "User %s berhasil dikeluarkan dari grup.",
+            user_id,
+        )
+
+        return True
+
+    except TelegramError:
+
+        logger.exception(
+            "Gagal mengeluarkan user %s dari grup.",
+            user_id,
+        )
+
+        return False
 
 
 # =========================================================
-# AUTOMATIC EXPIRY CHECKER
+# AUTOMATIC MEMBERSHIP EXPIRY
 # =========================================================
 
-async def expiry_checker(context: ContextTypes.DEFAULT_TYPE):
+async def expiry_checker(
+    context: ContextTypes.DEFAULT_TYPE,
+):
+
     current = now_utc()
 
     with db() as con:
+
         users = con.execute("""
-            SELECT * FROM users
+            SELECT *
+            FROM users
             WHERE trial_status='ACTIVE'
                OR membership_status='ACTIVE'
         """).fetchall()
 
     for user in users:
+
         user_id = user["telegram_id"]
 
-        trial_end = parse_time(user["trial_ends_at"])
-        membership_end = parse_time(user["membership_ends_at"])
+        trial_end = parse_time(
+            user["trial_ends_at"]
+        )
 
-        expired_trial = (
-            user["trial_status"] == "ACTIVE"
-            and trial_end is not None
-            and current >= trial_end
+        membership_end = parse_time(
+            user["membership_ends_at"]
         )
 
         expired_membership = (
@@ -780,56 +1199,66 @@ async def expiry_checker(context: ContextTypes.DEFAULT_TYPE):
             and current >= membership_end
         )
 
+        expired_trial = (
+            user["trial_status"] == "ACTIVE"
+            and user["membership_status"] != "ACTIVE"
+            and trial_end is not None
+            and current >= trial_end
+        )
+
         if not expired_trial and not expired_membership:
             continue
 
+        # Keluarkan user dari grup.
+        removed = await remove_from_group(user_id)
+
+        if expired_trial:
+
+            update_user(
+                user_id,
+                trial_status="USED",
+                membership_status="INACTIVE",
+            )
+
+            logger.info(
+                "Trial habis untuk %s",
+                user_id,
+            )
+
+        elif expired_membership:
+
+            update_user(
+                user_id,
+                membership_status="EXPIRED",
+            )
+
+            logger.info(
+                "Membership habis untuk %s",
+                user_id,
+            )
+
+        sync_user_to_sheet(user_id)
+
+        # Kirim penawaran perpanjangan otomatis.
         try:
-            await context.bot.ban_chat_member(
-                chat_id=SIGNAL_GROUP_ID,
-                user_id=user_id,
+
+            await send_renewal_offer(
+                user_id,
+                context,
             )
 
-            await context.bot.unban_chat_member(
-                chat_id=SIGNAL_GROUP_ID,
-                user_id=user_id,
-                only_if_banned=True,
-            )
+        except TelegramError:
 
-            if expired_trial:
-                update_user(
-                    user_id,
-                    trial_status="USED",
-                    membership_status="INACTIVE",
-                )
-
-                message = (
-                    "Waktu trial Kamu sudah Habis, "
-                    "silahkan Perpanjang Sekarang"
-                )
-
-            else:
-                update_user(
-                    user_id,
-                    membership_status="EXPIRED",
-                )
-
-                message = (
-                    "Masa langganan SIGNAL AI Anda sudah berakhir.\n"
-                    "Silakan pilih paket untuk memperpanjang akses."
-                )
-
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=message,
-            )
-
-            sync_user_to_sheet(user_id)
-
-            logger.info("Akses berakhir untuk %s", user_id)
-
-        except Exception:
             logger.exception(
-                "Gagal mengeluarkan user %s dari grup.",
+                "Gagal mengirim penawaran renewal kepada %s",
+                user_id,
+            )
+
+        if not removed:
+
+            logger.warning(
+                "User %s belum berhasil dikeluarkan. "
+                "Periksa izin bot di grup.",
                 user_id,
             )
 
@@ -839,24 +1268,47 @@ async def expiry_checker(context: ContextTypes.DEFAULT_TYPE):
 # =========================================================
 
 async def error_handler(update, context):
-    logger.exception(
+
+    logger.error(
         "Terjadi error saat memproses update:",
-        exc_info=context.error,
+        exc_info=(
+            type(context.error),
+            context.error,
+            context.error.__traceback__,
+        ) if context.error else None,
     )
 
 
 # =========================================================
-# START APPLICATION
+# APPLICATION INITIALIZATION
 # =========================================================
 
 async def post_init(app: Application):
+
     global application
+
     application = app
 
     init_database()
 
-    # Pastikan koneksi Google Sheets valid saat bot mulai.
-    await asyncio.to_thread(get_worksheet)
+    # Periksa Google Sheets tanpa membuat bot crash
+    # jika koneksi Google sementara bermasalah.
+
+    try:
+
+        await asyncio.to_thread(get_worksheet)
+
+        logger.info(
+            "Google Sheets MEMBERS siap digunakan."
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Google Sheets belum siap. Bot tetap dijalankan."
+        )
+
+    # Periksa masa aktif setiap 30 detik.
 
     app.job_queue.run_repeating(
         expiry_checker,
@@ -865,10 +1317,17 @@ async def post_init(app: Application):
         name="membership_expiry_checker",
     )
 
-    logger.info("SIGNAL AI MEMBERSHIP BOT berjalan.")
+    logger.info(
+        "SIGNAL AI MEMBERSHIP BOT berhasil dijalankan."
+    )
 
+
+# =========================================================
+# MAIN
+# =========================================================
 
 def main():
+
     global application
 
     application = (
@@ -878,7 +1337,16 @@ def main():
         .build()
     )
 
-    application.add_handler(CommandHandler("start", start))
+    # START
+
+    application.add_handler(
+        CommandHandler(
+            "start",
+            start,
+        )
+    )
+
+    # PACKAGE SELECTION
 
     application.add_handler(
         CallbackQueryHandler(
@@ -887,12 +1355,16 @@ def main():
         )
     )
 
+    # ADMIN APPROVAL / REJECTION
+
     application.add_handler(
         CallbackQueryHandler(
             admin_decision,
             pattern=r"^(approve|reject):",
         )
     )
+
+    # PAYMENT SCREENSHOT
 
     application.add_handler(
         MessageHandler(
@@ -901,6 +1373,8 @@ def main():
         )
     )
 
+    # GROUP JOIN DETECTION
+
     application.add_handler(
         ChatMemberHandler(
             member_update,
@@ -908,7 +1382,13 @@ def main():
         )
     )
 
-    application.add_error_handler(error_handler)
+    # ERROR HANDLER
+
+    application.add_error_handler(
+        error_handler
+    )
+
+    # START POLLING
 
     application.run_polling(
         allowed_updates=[
