@@ -1,0 +1,6 @@
+.env
+*.json
+*.session
+__pycache__/
+*.pyc
+data/
