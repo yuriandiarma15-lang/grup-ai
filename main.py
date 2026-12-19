@@ -69,7 +69,10 @@ PACKAGES = {
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
 
+# QRIS harus berupa JPG
 QRIS_FILE = ASSETS_DIR / "qris.jpg"
+
+# Gambar harga harus berupa PNG
 PRICE_IMAGE_FILE = ASSETS_DIR / "harga_paket.png"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -100,6 +103,7 @@ def db():
 
 
 def init_database():
+
     with db() as con:
 
         con.execute("""
@@ -147,7 +151,9 @@ def init_database():
 
 
 def get_user(user_id):
+
     with db() as con:
+
         return con.execute(
             "SELECT * FROM users WHERE telegram_id=?",
             (user_id,),
@@ -155,6 +161,7 @@ def get_user(user_id):
 
 
 def save_user(user_id, username, full_name):
+
     now = datetime.now(timezone.utc).isoformat()
 
     with db() as con:
@@ -221,6 +228,7 @@ def update_user(user_id, **fields):
     values.append(user_id)
 
     with db() as con:
+
         con.execute(
             f"UPDATE users SET {assignments} WHERE telegram_id=?",
             values,
@@ -271,6 +279,7 @@ def get_worksheet():
     spreadsheet = client.open_by_key(GOOGLE_SHEET_ID)
 
     try:
+
         worksheet = spreadsheet.worksheet("MEMBERS")
 
     except gspread.WorksheetNotFound:
@@ -288,6 +297,7 @@ def get_worksheet():
     current_headers = worksheet.row_values(1)
 
     if current_headers != SHEET_HEADERS:
+
         worksheet.update(
             range_name="A1:O1",
             values=[SHEET_HEADERS],
@@ -296,12 +306,68 @@ def get_worksheet():
     return worksheet
 
 
+# =========================================================
+# CHECK TRIAL DIRECTLY FROM GOOGLE SHEETS
+# =========================================================
+
+def check_trial_in_google_sheet(user_id):
+    """
+    Kolom A = telegram_id
+    Kolom E = trial_status
+
+    Jika Telegram ID sudah ditemukan di MEMBERS,
+    pengguna dianggap sudah pernah tercatat.
+
+    ID yang sudah tercatat tidak boleh mendapat trial
+    kedua, termasuk jika kolom E kosong atau NEVER.
+    """
+
+    worksheet = get_worksheet()
+
+    rows = worksheet.get_all_values()
+
+    for row_number, row in enumerate(
+        rows[1:],
+        start=2,
+    ):
+
+        sheet_id = (
+            str(row[0]).strip()
+            if len(row) >= 1
+            else ""
+        )
+
+        if sheet_id == str(user_id):
+
+            trial_status = (
+                str(row[4]).strip().upper()
+                if len(row) >= 5
+                else ""
+            )
+
+            return {
+                "found": True,
+                "status": trial_status,
+                "row": row_number,
+            }
+
+    return {
+        "found": False,
+        "status": "NEVER",
+        "row": None,
+    }
+
+
+# =========================================================
+# SYNC USER TO GOOGLE SHEETS
+# =========================================================
+
 def sync_user_to_sheet(user_id):
 
     user = get_user(user_id)
 
     if not user:
-        return
+        return False
 
     try:
 
@@ -333,26 +399,36 @@ def sync_user_to_sheet(user_id):
             telegram_ids[1:],
             start=2,
         ):
+
             if str(value).strip() == str(user_id):
+
                 existing_row = row_number
                 break
 
         if existing_row:
+
             worksheet.update(
                 range_name=f"A{existing_row}:O{existing_row}",
                 values=[row_values],
             )
+
         else:
+
             worksheet.append_row(
                 row_values,
                 value_input_option="USER_ENTERED",
             )
 
+        return True
+
     except Exception:
+
         logger.exception(
             "Google Sheets sync gagal untuk user %s",
             user_id,
         )
+
+        return False
 
 
 # =========================================================
@@ -371,7 +447,10 @@ def parse_time(value):
     result = datetime.fromisoformat(value)
 
     if result.tzinfo is None:
-        result = result.replace(tzinfo=timezone.utc)
+
+        result = result.replace(
+            tzinfo=timezone.utc
+        )
 
     return result
 
@@ -389,6 +468,7 @@ def format_wib(value):
 
 
 def format_rupiah(amount):
+
     return f"Rp{amount:,}".replace(",", ".")
 
 
@@ -408,6 +488,7 @@ async def create_invite(user_id, purpose):
     invite_url = link.invite_link
 
     with db() as con:
+
         con.execute("""
             INSERT OR REPLACE INTO invites
             (
@@ -437,6 +518,7 @@ async def create_invite(user_id, purpose):
 def find_invite(invite_url):
 
     with db() as con:
+
         return con.execute(
             "SELECT * FROM invites WHERE invite_link=?",
             (invite_url,),
@@ -488,6 +570,7 @@ async def send_renewal_offer(chat_id, context):
     if PRICE_IMAGE_FILE.exists():
 
         try:
+
             with open(PRICE_IMAGE_FILE, "rb") as photo:
 
                 await context.bot.send_photo(
@@ -500,6 +583,7 @@ async def send_renewal_offer(chat_id, context):
             return
 
         except Exception:
+
             logger.exception(
                 "Gagal mengirim gambar harga."
             )
@@ -525,7 +609,7 @@ async def show_packages(chat_id, context):
 
 
 # =========================================================
-# START COMMAND
+# START COMMAND - GOOGLE SHEETS IS THE TRIAL AUTHORITY
 # =========================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -548,6 +632,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Selamat datang di SIGNAL AI MEMBERSHIP."
     )
 
+    # -----------------------------------------------------
+    # 1. MEMBERSHIP MASIH AKTIF
+    # -----------------------------------------------------
+
     if record["membership_status"] == "ACTIVE":
 
         expiry = format_wib(
@@ -561,49 +649,217 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         return
 
-    if record["trial_status"] == "NEVER":
+    # -----------------------------------------------------
+    # 2. CEK GOOGLE SHEETS
+    # -----------------------------------------------------
 
-        invite = await create_invite(
+    try:
+
+        sheet_record = await asyncio.to_thread(
+            check_trial_in_google_sheet,
             user.id,
-            "TRIAL",
         )
 
-        update_user(
-            user.id,
-            trial_status="INVITED",
-        )
+    except Exception:
 
-        sync_user_to_sheet(user.id)
+        logger.exception(
+            "Gagal memeriksa riwayat trial Google Sheets."
+        )
 
         await update.message.reply_text(
-            "🎁 Anda mendapatkan trial gratis selama "
-            f"{TRIAL_MINUTES} menit.\n\n"
-            "Waktu trial dimulai ketika Anda berhasil "
-            "masuk ke grup Signal AI.\n\n"
-            f"Link masuk trial:\n{invite}\n\n"
-            "Link hanya dapat digunakan satu kali."
+            "⚠️ Sistem sedang tidak dapat memeriksa "
+            "riwayat trial Anda.\n\n"
+            "Silakan coba kembali beberapa saat lagi.\n\n"
+            "Trial tidak akan diberikan sebelum "
+            "pemeriksaan berhasil."
         )
 
         return
 
-    if record["trial_status"] in ("INVITED", "ACTIVE"):
+    # -----------------------------------------------------
+    # 3. ID SUDAH ADA DI GOOGLE SHEETS
+    #    JANGAN BERIKAN TRIAL KEDUA
+    # -----------------------------------------------------
 
-        await update.message.reply_text(
-            "Trial Anda sudah pernah diberikan atau "
-            "sedang berjalan.\n\n"
-            "Silakan pilih paket langganan."
+    if sheet_record["found"]:
+
+        sheet_status = sheet_record["status"]
+
+        logger.info(
+            "User %s ditemukan di Google Sheets. "
+            "Trial status: %s",
+            user.id,
+            sheet_status,
         )
 
-        await show_packages(
+        # Jika status valid, sinkronkan ke SQLite.
+        if sheet_status in (
+            "INVITED",
+            "ACTIVE",
+            "USED",
+        ):
+
+            update_user(
+                user.id,
+                trial_status=sheet_status,
+            )
+
+        else:
+
+            # Status kosong, NEVER, atau status tidak dikenal.
+            # Karena ID sudah tercatat, jangan berikan trial.
+            update_user(
+                user.id,
+                trial_status="USED",
+            )
+
+            sync_user_to_sheet(user.id)
+
+        await update.message.reply_text(
+            "⚠️ Anda sudah pernah terdaftar di SIGNAL AI.\n\n"
+            "Trial gratis hanya tersedia satu kali "
+            "untuk setiap Telegram ID.\n\n"
+            "Untuk melanjutkan akses, silakan pilih "
+            "paket langganan berbayar."
+        )
+
+        await send_renewal_offer(
             update.effective_chat.id,
             context,
         )
 
         return
 
-    await send_renewal_offer(
-        update.effective_chat.id,
-        context,
+    # -----------------------------------------------------
+    # 4. ID TIDAK ADA DI SHEETS
+    #    PERIKSA SQLITE SEBAGAI PERLINDUNGAN TAMBAHAN
+    # -----------------------------------------------------
+
+    record = get_user(user.id)
+
+    if record["trial_status"] != "NEVER":
+
+        logger.warning(
+            "User %s tidak ada di Sheets tetapi SQLite "
+            "menunjukkan trial %s. Trial baru diblokir.",
+            user.id,
+            record["trial_status"],
+        )
+
+        await update.message.reply_text(
+            "⚠️ Trial gratis Anda sudah pernah diberikan.\n\n"
+            "Silakan pilih paket langganan berbayar."
+        )
+
+        await send_renewal_offer(
+            update.effective_chat.id,
+            context,
+        )
+
+        return
+
+    # -----------------------------------------------------
+    # 5. USER BENAR-BENAR BARU
+    #    CATAT INVITED KE SHEETS SEBELUM MEMBERIKAN LINK
+    # -----------------------------------------------------
+
+    update_user(
+        user.id,
+        trial_status="INVITED",
+    )
+
+    saved = await asyncio.to_thread(
+        sync_user_to_sheet,
+        user.id,
+    )
+
+    if not saved:
+
+        logger.error(
+            "Trial diblokir untuk %s karena gagal "
+            "menyimpan riwayat ke Google Sheets.",
+            user.id,
+        )
+
+        await update.message.reply_text(
+            "⚠️ Sistem belum dapat menyimpan data trial Anda.\n\n"
+            "Silakan coba kembali beberapa saat lagi "
+            "atau hubungi Admin."
+        )
+
+        return
+
+    # Verifikasi ulang bahwa ID benar-benar tersimpan.
+    try:
+
+        verification = await asyncio.to_thread(
+            check_trial_in_google_sheet,
+            user.id,
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Verifikasi penyimpanan trial gagal."
+        )
+
+        await update.message.reply_text(
+            "⚠️ Data trial belum dapat diverifikasi.\n\n"
+            "Silakan hubungi Admin."
+        )
+
+        return
+
+    if (
+        not verification["found"]
+        or verification["status"] != "INVITED"
+    ):
+
+        logger.error(
+            "Verifikasi trial gagal untuk user %s.",
+            user.id,
+        )
+
+        await update.message.reply_text(
+            "⚠️ Data trial belum berhasil diverifikasi.\n\n"
+            "Silakan hubungi Admin."
+        )
+
+        return
+
+    # -----------------------------------------------------
+    # 6. BUAT LINK TRIAL UNTUK USER BARU
+    # -----------------------------------------------------
+
+    try:
+
+        invite = await create_invite(
+            user.id,
+            "TRIAL",
+        )
+
+    except TelegramError:
+
+        logger.exception(
+            "Gagal membuat link trial untuk %s",
+            user.id,
+        )
+
+        await update.message.reply_text(
+            "⚠️ Link trial belum berhasil dibuat.\n\n"
+            "Riwayat trial Anda sudah tercatat. "
+            "Silakan hubungi Admin untuk bantuan."
+        )
+
+        return
+
+    await update.message.reply_text(
+        "🎁 Anda mendapatkan trial gratis selama "
+        f"{TRIAL_MINUTES} menit.\n\n"
+        "Waktu trial dimulai ketika Anda berhasil "
+        "masuk ke grup Signal AI.\n\n"
+        f"Link masuk trial:\n{invite}\n\n"
+        "Link hanya dapat digunakan satu kali."
     )
 
 
@@ -668,6 +924,7 @@ async def package_selected(
             return
 
         except Exception:
+
             logger.exception(
                 "Gagal mengirim gambar QRIS."
             )
@@ -693,7 +950,10 @@ async def receive_proof(
 
     record = get_user(user.id)
 
-    if not record or record["payment_status"] != "WAITING_PROOF":
+    if (
+        not record
+        or record["payment_status"] != "WAITING_PROOF"
+    ):
 
         await update.message.reply_text(
             "Silakan pilih paket langganan terlebih dahulu "
@@ -804,6 +1064,7 @@ async def receive_proof(
         )
 
         with db() as con:
+
             con.execute(
                 "UPDATE payments SET status='DELIVERY_FAILED' "
                 "WHERE id=?",
@@ -814,6 +1075,8 @@ async def receive_proof(
             user.id,
             payment_status="WAITING_PROOF",
         )
+
+        sync_user_to_sheet(user.id)
 
         await update.message.reply_text(
             "Bukti belum berhasil diteruskan ke Admin. "
@@ -904,6 +1167,7 @@ async def admin_decision(
             and previous_expiry
             and previous_expiry > base_time
         ):
+
             base_time = previous_expiry
 
         expiry = base_time + timedelta(days=days)
@@ -1068,17 +1332,21 @@ async def member_update(
     invite = find_invite(invite_url)
 
     if not invite:
+
         logger.warning(
             "Join dengan invite tidak dikenal: %s",
             user_id,
         )
+
         return
 
     if invite["telegram_id"] != user_id:
+
         logger.warning(
             "Invite digunakan oleh ID berbeda: %s",
             user_id,
         )
+
         return
 
     if invite["purpose"] == "TRIAL":
@@ -1086,6 +1354,39 @@ async def member_update(
         user = get_user(user_id)
 
         if not user or user["trial_status"] != "INVITED":
+            return
+
+        # Cek ulang Google Sheets sebelum mengaktifkan trial.
+        try:
+
+            sheet_record = await asyncio.to_thread(
+                check_trial_in_google_sheet,
+                user_id,
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Gagal memeriksa Google Sheets saat aktivasi trial."
+            )
+
+            await remove_from_group(user_id)
+
+            return
+
+        if (
+            not sheet_record["found"]
+            or sheet_record["status"] != "INVITED"
+        ):
+
+            logger.warning(
+                "Aktivasi trial diblokir untuk %s. "
+                "Status Google Sheets tidak sesuai.",
+                user_id,
+            )
+
+            await remove_from_group(user_id)
+
             return
 
         started = now_utc()
@@ -1101,7 +1402,21 @@ async def member_update(
             trial_ends_at=expires.isoformat(),
         )
 
-        sync_user_to_sheet(user_id)
+        synced = await asyncio.to_thread(
+            sync_user_to_sheet,
+            user_id,
+        )
+
+        if not synced:
+
+            logger.error(
+                "Gagal menyimpan status ACTIVE ke Sheets untuk %s.",
+                user_id,
+            )
+
+            await remove_from_group(user_id)
+
+            return
 
         try:
 
@@ -1110,7 +1425,8 @@ async def member_update(
                 text=(
                     "🎁 TRIAL SIGNAL AI ANDA SUDAH DIMULAI!\n\n"
                     f"Trial berlangsung selama {TRIAL_MINUTES} menit.\n"
-                    f"Berakhir pada: {expires.astimezone(WIB).strftime('%d-%m-%Y %H:%M WIB')}"
+                    f"Berakhir pada: "
+                    f"{expires.astimezone(WIB).strftime('%d-%m-%Y %H:%M WIB')}"
                 ),
             )
 
@@ -1296,7 +1612,9 @@ async def post_init(app: Application):
 
     try:
 
-        await asyncio.to_thread(get_worksheet)
+        await asyncio.to_thread(
+            get_worksheet
+        )
 
         logger.info(
             "Google Sheets MEMBERS siap digunakan."
