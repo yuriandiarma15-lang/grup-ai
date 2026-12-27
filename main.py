@@ -4,6 +4,7 @@ import json
 import sqlite3
 import logging
 import asyncio
+import threading
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -69,10 +70,7 @@ PACKAGES = {
 BASE_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = BASE_DIR / "assets"
 
-# QRIS harus berupa JPG
 QRIS_FILE = ASSETS_DIR / "qris.jpg"
-
-# Gambar harga harus berupa PNG
 PRICE_IMAGE_FILE = ASSETS_DIR / "harga_paket.png"
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -90,6 +88,10 @@ logging.basicConfig(
 logger = logging.getLogger("SIGNAL_AI_MEMBERSHIP")
 
 application = None
+
+# Mencegah penulisan Google Sheets bersamaan
+# dalam satu proses Python.
+SHEET_SYNC_LOCK = threading.RLock()
 
 
 # =========================================================
@@ -221,7 +223,8 @@ def update_user(user_id, **fields):
         return
 
     assignments = ", ".join(
-        f"{key}=?" for key in fields
+        f"{key}=?"
+        for key in fields
     )
 
     values = list(fields.values())
@@ -294,14 +297,64 @@ def get_worksheet():
             cols=15,
         )
 
-    current_headers = worksheet.row_values(1)
+    # Pastikan tersedia minimal 15 kolom.
+    if worksheet.col_count < 15:
+        worksheet.resize(cols=15)
 
-    if current_headers != SHEET_HEADERS:
+    # Baca header A sampai O saja.
+    header_values = worksheet.get("A1:O1")
+
+    current_headers = (
+        header_values[0]
+        if header_values
+        else []
+    )
+
+    # Jika tab benar-benar kosong, buat header.
+    if not any(
+        str(value).strip()
+        for value in current_headers
+    ):
 
         worksheet.update(
             range_name="A1:O1",
             values=[SHEET_HEADERS],
+            value_input_option="RAW",
         )
+
+        logger.info(
+            "Header MEMBERS berhasil dibuat."
+        )
+
+    else:
+
+        current_headers = (
+            current_headers + [""] * 15
+        )[:15]
+
+        # Jangan mengubah header secara otomatis.
+        # Jika tidak sesuai, hentikan penulisan.
+        if current_headers != SHEET_HEADERS:
+
+            logger.error(
+                "HEADER GOOGLE SHEETS TIDAK SESUAI!"
+            )
+
+            logger.error(
+                "Header ditemukan: %s",
+                current_headers,
+            )
+
+            logger.error(
+                "Header diwajibkan: %s",
+                SHEET_HEADERS,
+            )
+
+            raise RuntimeError(
+                "Susunan header MEMBERS tidak sesuai. "
+                "Penulisan data dihentikan untuk mencegah "
+                "kesalahan kolom."
+            )
 
     return worksheet
 
@@ -315,19 +368,18 @@ def check_trial_in_google_sheet(user_id):
     Kolom A = telegram_id
     Kolom E = trial_status
 
-    Jika Telegram ID sudah ditemukan di MEMBERS,
-    pengguna dianggap sudah pernah tercatat.
-
-    ID yang sudah tercatat tidak boleh mendapat trial
-    kedua, termasuk jika kolom E kosong atau NEVER.
+    ID yang sudah tercatat tidak boleh mendapat
+    trial kedua, meskipun statusnya kosong.
     """
 
     worksheet = get_worksheet()
 
-    rows = worksheet.get_all_values()
+    rows = worksheet.get("A2:O")
+
+    matching_rows = []
 
     for row_number, row in enumerate(
-        rows[1:],
+        rows,
         start=2,
     ):
 
@@ -338,18 +390,31 @@ def check_trial_in_google_sheet(user_id):
         )
 
         if sheet_id == str(user_id):
+            matching_rows.append((row_number, row))
 
-            trial_status = (
-                str(row[4]).strip().upper()
-                if len(row) >= 5
-                else ""
-            )
+    if len(matching_rows) > 1:
 
-            return {
-                "found": True,
-                "status": trial_status,
-                "row": row_number,
-            }
+        raise RuntimeError(
+            f"Telegram ID {user_id} ditemukan lebih dari "
+            f"satu kali di MEMBERS: "
+            f"{[item[0] for item in matching_rows]}"
+        )
+
+    if matching_rows:
+
+        row_number, row = matching_rows[0]
+
+        trial_status = (
+            str(row[4]).strip().upper()
+            if len(row) >= 5
+            else ""
+        )
+
+        return {
+            "found": True,
+            "status": trial_status,
+            "row": row_number,
+        }
 
     return {
         "found": False,
@@ -364,71 +429,122 @@ def check_trial_in_google_sheet(user_id):
 
 def sync_user_to_sheet(user_id):
 
-    user = get_user(user_id)
+    with SHEET_SYNC_LOCK:
 
-    if not user:
-        return False
+        user = get_user(user_id)
 
-    try:
+        if not user:
 
-        worksheet = get_worksheet()
-
-        row_values = [
-            user["telegram_id"],
-            user["username"] or "",
-            user["full_name"] or "",
-            user["first_start_at"] or "",
-            user["trial_status"] or "",
-            user["trial_started_at"] or "",
-            user["trial_ends_at"] or "",
-            user["package"] or "",
-            user["amount"] or "",
-            user["payment_status"] or "",
-            user["paid_at"] or "",
-            user["membership_ends_at"] or "",
-            user["membership_status"] or "",
-            user["invite_link"] or "",
-            user["admin_notes"] or "",
-        ]
-
-        telegram_ids = worksheet.col_values(1)
-
-        existing_row = None
-
-        for row_number, value in enumerate(
-            telegram_ids[1:],
-            start=2,
-        ):
-
-            if str(value).strip() == str(user_id):
-
-                existing_row = row_number
-                break
-
-        if existing_row:
-
-            worksheet.update(
-                range_name=f"A{existing_row}:O{existing_row}",
-                values=[row_values],
+            logger.warning(
+                "User %s tidak ditemukan di SQLite.",
+                user_id,
             )
 
-        else:
+            return False
 
-            worksheet.append_row(
-                row_values,
-                value_input_option="USER_ENTERED",
+        try:
+
+            worksheet = get_worksheet()
+
+            # Urutan data WAJIB sama dengan SHEET_HEADERS.
+            row_values = [
+                user["telegram_id"],
+                user["username"] or "",
+                user["full_name"] or "",
+                user["first_start_at"] or "",
+                user["trial_status"] or "",
+                user["trial_started_at"] or "",
+                user["trial_ends_at"] or "",
+                user["package"] or "",
+                (
+                    user["amount"]
+                    if user["amount"] is not None
+                    else ""
+                ),
+                user["payment_status"] or "",
+                user["paid_at"] or "",
+                user["membership_ends_at"] or "",
+                user["membership_status"] or "",
+                user["invite_link"] or "",
+                user["admin_notes"] or "",
+            ]
+
+            # Pastikan jumlah data tepat 15 kolom.
+            if len(row_values) != len(SHEET_HEADERS):
+
+                logger.error(
+                    "Jumlah data tidak sesuai header untuk user %s.",
+                    user_id,
+                )
+
+                return False
+
+            # Periksa ID yang sudah ada di kolom A.
+            telegram_ids = worksheet.col_values(1)
+
+            matching_rows = []
+
+            for row_number, value in enumerate(
+                telegram_ids[1:],
+                start=2,
+            ):
+
+                if str(value).strip() == str(user_id):
+                    matching_rows.append(row_number)
+
+            # Jika ID ganda, jangan menulis.
+            if len(matching_rows) > 1:
+
+                logger.error(
+                    "Telegram ID %s ditemukan lebih dari satu "
+                    "baris di MEMBERS: %s",
+                    user_id,
+                    matching_rows,
+                )
+
+                return False
+
+            if matching_rows:
+
+                existing_row = matching_rows[0]
+
+                worksheet.update(
+                    range_name=f"A{existing_row}:O{existing_row}",
+                    values=[row_values],
+                    value_input_option="RAW",
+                )
+
+                logger.info(
+                    "Google Sheets diperbarui | "
+                    "User: %s | Baris: %s",
+                    user_id,
+                    existing_row,
+                )
+
+            else:
+
+                worksheet.append_row(
+                    row_values,
+                    value_input_option="RAW",
+                    table_range="A:O",
+                )
+
+                logger.info(
+                    "Data baru ditambahkan ke Google Sheets | "
+                    "User: %s",
+                    user_id,
+                )
+
+            return True
+
+        except Exception:
+
+            logger.exception(
+                "Google Sheets sync gagal untuk user %s",
+                user_id,
             )
 
-        return True
-
-    except Exception:
-
-        logger.exception(
-            "Google Sheets sync gagal untuk user %s",
-            user_id,
-        )
-
-        return False
+            return False
 
 
 # =========================================================
@@ -678,7 +794,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # -----------------------------------------------------
     # 3. ID SUDAH ADA DI GOOGLE SHEETS
-    #    JANGAN BERIKAN TRIAL KEDUA
     # -----------------------------------------------------
 
     if sheet_record["found"]:
@@ -692,7 +807,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sheet_status,
         )
 
-        # Jika status valid, sinkronkan ke SQLite.
         if sheet_status in (
             "INVITED",
             "ACTIVE",
@@ -706,8 +820,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         else:
 
-            # Status kosong, NEVER, atau status tidak dikenal.
-            # Karena ID sudah tercatat, jangan berikan trial.
             update_user(
                 user.id,
                 trial_status="USED",
@@ -732,7 +844,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # -----------------------------------------------------
     # 4. ID TIDAK ADA DI SHEETS
-    #    PERIKSA SQLITE SEBAGAI PERLINDUNGAN TAMBAHAN
     # -----------------------------------------------------
 
     record = get_user(user.id)
@@ -759,8 +870,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # -----------------------------------------------------
-    # 5. USER BENAR-BENAR BARU
-    #    CATAT INVITED KE SHEETS SEBELUM MEMBERIKAN LINK
+    # 5. USER BARU
     # -----------------------------------------------------
 
     update_user(
@@ -789,7 +899,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         return
 
-    # Verifikasi ulang bahwa ID benar-benar tersimpan.
+    # Verifikasi ulang penyimpanan.
     try:
 
         verification = await asyncio.to_thread(
@@ -828,7 +938,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # -----------------------------------------------------
-    # 6. BUAT LINK TRIAL UNTUK USER BARU
+    # 6. BUAT LINK TRIAL
     # -----------------------------------------------------
 
     try:
@@ -1356,7 +1466,6 @@ async def member_update(
         if not user or user["trial_status"] != "INVITED":
             return
 
-        # Cek ulang Google Sheets sebelum mengaktifkan trial.
         try:
 
             sheet_record = await asyncio.to_thread(
@@ -1525,7 +1634,6 @@ async def expiry_checker(
         if not expired_trial and not expired_membership:
             continue
 
-        # Keluarkan user dari grup.
         removed = await remove_from_group(user_id)
 
         if expired_trial:
@@ -1555,7 +1663,6 @@ async def expiry_checker(
 
         sync_user_to_sheet(user_id)
 
-        # Kirim penawaran perpanjangan otomatis.
         try:
 
             await send_renewal_offer(
@@ -1607,9 +1714,6 @@ async def post_init(app: Application):
 
     init_database()
 
-    # Periksa Google Sheets tanpa membuat bot crash
-    # jika koneksi Google sementara bermasalah.
-
     try:
 
         await asyncio.to_thread(
@@ -1625,8 +1729,6 @@ async def post_init(app: Application):
         logger.exception(
             "Google Sheets belum siap. Bot tetap dijalankan."
         )
-
-    # Periksa masa aktif setiap 30 detik.
 
     app.job_queue.run_repeating(
         expiry_checker,
@@ -1655,16 +1757,12 @@ def main():
         .build()
     )
 
-    # START
-
     application.add_handler(
         CommandHandler(
             "start",
             start,
         )
     )
-
-    # PACKAGE SELECTION
 
     application.add_handler(
         CallbackQueryHandler(
@@ -1673,16 +1771,12 @@ def main():
         )
     )
 
-    # ADMIN APPROVAL / REJECTION
-
     application.add_handler(
         CallbackQueryHandler(
             admin_decision,
             pattern=r"^(approve|reject):",
         )
     )
-
-    # PAYMENT SCREENSHOT
 
     application.add_handler(
         MessageHandler(
@@ -1691,8 +1785,6 @@ def main():
         )
     )
 
-    # GROUP JOIN DETECTION
-
     application.add_handler(
         ChatMemberHandler(
             member_update,
@@ -1700,13 +1792,9 @@ def main():
         )
     )
 
-    # ERROR HANDLER
-
     application.add_error_handler(
         error_handler
     )
-
-    # START POLLING
 
     application.run_polling(
         allowed_updates=[
