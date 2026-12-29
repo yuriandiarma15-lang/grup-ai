@@ -54,16 +54,14 @@ GOOGLE_SERVICE_ACCOUNT_JSON = os.environ[
 
 TRIAL_MINUTES = 30
 
+# HANYA SATU PAKET: PERMANEN
+# days=None berarti tidak memiliki tanggal kedaluwarsa.
+
 PACKAGES = {
-    "month": {
-        "name": "1 Bulan",
-        "amount": 200000,
-        "days": 30,
-    },
-    "year": {
-        "name": "1 Tahun",
-        "amount": 500000,
-        "days": 365,
+    "permanent": {
+        "name": "Akses Permanen",
+        "amount": 299000,
+        "days": None,
     },
 }
 
@@ -89,8 +87,6 @@ logger = logging.getLogger("SIGNAL_AI_MEMBERSHIP")
 
 application = None
 
-# Mencegah penulisan Google Sheets bersamaan
-# dalam satu proses Python.
 SHEET_SYNC_LOCK = threading.RLock()
 
 
@@ -99,8 +95,10 @@ SHEET_SYNC_LOCK = threading.RLock()
 # =========================================================
 
 def db():
+
     connection = sqlite3.connect(DB_FILE)
     connection.row_factory = sqlite3.Row
+
     return connection
 
 
@@ -297,11 +295,9 @@ def get_worksheet():
             cols=15,
         )
 
-    # Pastikan tersedia minimal 15 kolom.
     if worksheet.col_count < 15:
         worksheet.resize(cols=15)
 
-    # Baca header A sampai O saja.
     header_values = worksheet.get("A1:O1")
 
     current_headers = (
@@ -310,7 +306,6 @@ def get_worksheet():
         else []
     )
 
-    # Jika tab benar-benar kosong, buat header.
     if not any(
         str(value).strip()
         for value in current_headers
@@ -332,8 +327,6 @@ def get_worksheet():
             current_headers + [""] * 15
         )[:15]
 
-        # Jangan mengubah header secara otomatis.
-        # Jika tidak sesuai, hentikan penulisan.
         if current_headers != SHEET_HEADERS:
 
             logger.error(
@@ -352,8 +345,7 @@ def get_worksheet():
 
             raise RuntimeError(
                 "Susunan header MEMBERS tidak sesuai. "
-                "Penulisan data dihentikan untuk mencegah "
-                "kesalahan kolom."
+                "Penulisan data dihentikan."
             )
 
     return worksheet
@@ -364,13 +356,6 @@ def get_worksheet():
 # =========================================================
 
 def check_trial_in_google_sheet(user_id):
-    """
-    Kolom A = telegram_id
-    Kolom E = trial_status
-
-    ID yang sudah tercatat tidak boleh mendapat
-    trial kedua, meskipun statusnya kosong.
-    """
 
     worksheet = get_worksheet()
 
@@ -446,7 +431,6 @@ def sync_user_to_sheet(user_id):
 
             worksheet = get_worksheet()
 
-            # Urutan data WAJIB sama dengan SHEET_HEADERS.
             row_values = [
                 user["telegram_id"],
                 user["username"] or "",
@@ -469,7 +453,6 @@ def sync_user_to_sheet(user_id):
                 user["admin_notes"] or "",
             ]
 
-            # Pastikan jumlah data tepat 15 kolom.
             if len(row_values) != len(SHEET_HEADERS):
 
                 logger.error(
@@ -479,7 +462,6 @@ def sync_user_to_sheet(user_id):
 
                 return False
 
-            # Periksa ID yang sudah ada di kolom A.
             telegram_ids = worksheet.col_values(1)
 
             matching_rows = []
@@ -492,7 +474,6 @@ def sync_user_to_sheet(user_id):
                 if str(value).strip() == str(user_id):
                     matching_rows.append(row_number)
 
-            # Jika ID ganda, jangan menulis.
             if len(matching_rows) > 1:
 
                 logger.error(
@@ -552,6 +533,7 @@ def sync_user_to_sheet(user_id):
 # =========================================================
 
 def now_utc():
+
     return datetime.now(timezone.utc)
 
 
@@ -651,15 +633,8 @@ def package_keyboard():
 
         [
             InlineKeyboardButton(
-                "1 Bulan - Rp200.000",
-                callback_data="package:month",
-            )
-        ],
-
-        [
-            InlineKeyboardButton(
-                "1 Tahun - Rp500.000",
-                callback_data="package:year",
+                "♾️ AKSES PERMANEN - Rp299.000",
+                callback_data="package:permanent",
             )
         ],
 
@@ -669,13 +644,15 @@ def package_keyboard():
 def renewal_caption():
 
     return (
-        "🚀 PERPANJANG GRUP AI KAMU SEKARANG!\n\n"
-        "Masa trial atau membership Anda telah berakhir.\n\n"
-        "Pilih paket untuk mendapatkan kembali akses "
-        "ke grup SIGNAL AI.\n\n"
-        "🥉 1 Bulan : Rp200.000\n"
-        "💎 1 Tahun : Rp500.000\n\n"
-        "Klik tombol di bawah untuk memilih paket."
+        "🚀 GABUNG SIGNAL AI SEKARANG!\n\n"
+        "Dapatkan akses eksklusif ke grup SIGNAL AI.\n\n"
+        "♾️ AKSES PERMANEN\n"
+        "💰 Biaya Registrasi: Rp299.000\n\n"
+        "✅ Cukup bayar satu kali.\n"
+        "✅ Tidak ada biaya bulanan.\n"
+        "✅ Tidak ada biaya tahunan.\n"
+        "✅ Akses berlaku selamanya.\n\n"
+        "Klik tombol di bawah untuk bergabung!"
     )
 
 
@@ -716,16 +693,20 @@ async def show_packages(chat_id, context):
     await context.bot.send_message(
         chat_id=chat_id,
         text=(
-            "Pilih paket langganan SIGNAL AI:\n\n"
-            "1. 1 Bulan — Rp200.000\n"
-            "2. 1 Tahun — Rp500.000"
+            "🚀 PAKET MEMBERSHIP SIGNAL AI\n\n"
+            "♾️ AKSES PERMANEN\n"
+            "💰 Biaya Registrasi: Rp299.000\n\n"
+            "✅ Bayar satu kali.\n"
+            "✅ Akses berlaku selamanya.\n"
+            "✅ Tanpa biaya bulanan atau tahunan.\n\n"
+            "Silakan tekan tombol di bawah."
         ),
         reply_markup=package_keyboard(),
     )
 
 
 # =========================================================
-# START COMMAND - GOOGLE SHEETS IS THE TRIAL AUTHORITY
+# START COMMAND
 # =========================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -749,18 +730,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     # -----------------------------------------------------
-    # 1. MEMBERSHIP MASIH AKTIF
+    # 1. MEMBERSHIP PERMANEN MASIH AKTIF
     # -----------------------------------------------------
 
     if record["membership_status"] == "ACTIVE":
 
-        expiry = format_wib(
-            record["membership_ends_at"]
-        )
+        if not record["membership_ends_at"]:
+
+            expiry_text = "Selamanya (Permanen)"
+
+        else:
+
+            expiry_text = format_wib(
+                record["membership_ends_at"]
+            )
 
         await update.message.reply_text(
-            "Membership Anda masih aktif.\n\n"
-            f"Masa aktif berakhir: {expiry}"
+            "✅ MEMBERSHIP ANDA MASIH AKTIF!\n\n"
+            "Paket: Akses Permanen\n"
+            f"Masa aktif: {expiry_text}"
         )
 
         return
@@ -832,7 +820,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Trial gratis hanya tersedia satu kali "
             "untuk setiap Telegram ID.\n\n"
             "Untuk melanjutkan akses, silakan pilih "
-            "paket langganan berbayar."
+            "akses permanen."
         )
 
         await send_renewal_offer(
@@ -859,7 +847,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text(
             "⚠️ Trial gratis Anda sudah pernah diberikan.\n\n"
-            "Silakan pilih paket langganan berbayar."
+            "Silakan pilih akses permanen."
         )
 
         await send_renewal_offer(
@@ -900,6 +888,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # Verifikasi ulang penyimpanan.
+
     try:
 
         verification = await asyncio.to_thread(
@@ -1066,8 +1055,7 @@ async def receive_proof(
     ):
 
         await update.message.reply_text(
-            "Silakan pilih paket langganan terlebih dahulu "
-            "melalui menu perpanjangan."
+            "Silakan pilih paket akses permanen terlebih dahulu."
         )
 
         return
@@ -1254,54 +1242,101 @@ async def admin_decision(
 
     user_id = payment["telegram_id"]
 
+    # -----------------------------------------------------
+    # APPROVE
+    # -----------------------------------------------------
+
     if action == "approve":
 
-        package_key = (
-            "month"
-            if payment["package"] == "1 Bulan"
-            else "year"
+        # Cari paket berdasarkan nama.
+        package = next(
+            (
+                item
+                for item in PACKAGES.values()
+                if item["name"] == payment["package"]
+            ),
+            None,
         )
 
-        days = PACKAGES[package_key]["days"]
+        if not package:
 
-        current_user = get_user(user_id)
+            await query.answer(
+                "Paket pembayaran tidak ditemukan.",
+                show_alert=True,
+            )
 
-        previous_expiry = parse_time(
-            current_user["membership_ends_at"]
-        )
+            return
 
-        base_time = now_utc()
+        # Paket permanen tidak mempunyai masa kedaluwarsa.
+        days = package["days"]
 
-        if (
-            current_user["membership_status"] == "ACTIVE"
-            and previous_expiry
-            and previous_expiry > base_time
-        ):
+        if days is None:
 
-            base_time = previous_expiry
+            expiry = None
 
-        expiry = base_time + timedelta(days=days)
+        else:
 
+            current_user = get_user(user_id)
+
+            previous_expiry = parse_time(
+                current_user["membership_ends_at"]
+            )
+
+            base_time = now_utc()
+
+            if (
+                current_user["membership_status"] == "ACTIVE"
+                and previous_expiry
+                and previous_expiry > base_time
+            ):
+
+                base_time = previous_expiry
+
+            expiry = (
+                base_time + timedelta(days=days)
+            )
+
+        # Ubah status pembayaran hanya jika masih PENDING.
         with db() as con:
 
-            con.execute(
+            cursor = con.execute(
                 "UPDATE payments SET status='APPROVED' "
                 "WHERE id=? AND status='PENDING'",
                 (payment_id,),
             )
 
+            if cursor.rowcount != 1:
+
+                await query.answer(
+                    "Pembayaran sudah diproses oleh Admin lain.",
+                    show_alert=True,
+                )
+
+                return
+
+        # Aktifkan membership permanen.
         update_user(
             user_id,
             package=payment["package"],
             amount=payment["amount"],
             payment_status="APPROVED",
             paid_at=now_utc().isoformat(),
-            membership_ends_at=expiry.isoformat(),
+            membership_ends_at=(
+                expiry.isoformat()
+                if expiry is not None
+                else None
+            ),
             membership_status="ACTIVE",
             admin_notes=f"Approved by {admin_id}",
         )
 
         sync_user_to_sheet(user_id)
+
+        expiry_text = (
+            "Selamanya (Permanen)"
+            if expiry is None
+            else format_wib(expiry.isoformat())
+        )
 
         try:
 
@@ -1316,7 +1351,8 @@ async def admin_decision(
                     "🎉 PEMBAYARAN ANDA DISETUJUI!\n\n"
                     f"Paket: {payment['package']}\n"
                     f"Nominal: {format_rupiah(payment['amount'])}\n"
-                    f"Masa aktif sampai: {format_wib(expiry.isoformat())}\n\n"
+                    f"Masa aktif: {expiry_text}\n\n"
+                    "Terima kasih telah bergabung dengan SIGNAL AI.\n\n"
                     "Silakan gunakan link berikut untuk "
                     "masuk ke grup Signal AI:\n\n"
                     f"{invite}\n\n"
@@ -1343,15 +1379,28 @@ async def admin_decision(
             reply_markup=None,
         )
 
+    # -----------------------------------------------------
+    # REJECT
+    # -----------------------------------------------------
+
     elif action == "reject":
 
         with db() as con:
 
-            con.execute(
+            cursor = con.execute(
                 "UPDATE payments SET status='REJECTED' "
                 "WHERE id=? AND status='PENDING'",
                 (payment_id,),
             )
+
+            if cursor.rowcount != 1:
+
+                await query.answer(
+                    "Pembayaran sudah diproses oleh Admin lain.",
+                    show_alert=True,
+                )
+
+                return
 
         update_user(
             user_id,
@@ -1369,8 +1418,8 @@ async def admin_decision(
                     "❌ BUKTI PEMBAYARAN BELUM DISETUJUI.\n\n"
                     "Mohon maaf, bukti pembayaran Anda "
                     "belum dapat disetujui oleh Admin.\n\n"
-                    "Silakan pilih paket kembali dan kirim "
-                    "bukti pembayaran yang sesuai."
+                    "Silakan pilih akses permanen kembali "
+                    "dan kirim bukti pembayaran yang sesuai."
                 ),
                 reply_markup=package_keyboard(),
             )
@@ -1618,6 +1667,9 @@ async def expiry_checker(
             user["membership_ends_at"]
         )
 
+        # Membership permanen mempunyai membership_ends_at=None.
+        # Karena itu tidak akan dianggap kedaluwarsa.
+
         expired_membership = (
             user["membership_status"] == "ACTIVE"
             and membership_end is not None
@@ -1673,7 +1725,7 @@ async def expiry_checker(
         except TelegramError:
 
             logger.exception(
-                "Gagal mengirim penawaran renewal kepada %s",
+                "Gagal mengirim penawaran kepada %s",
                 user_id,
             )
 
